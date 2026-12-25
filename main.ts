@@ -1,143 +1,215 @@
-// Pump.fun 6H Paper Sprint (Dec 25) paper bot.
-// Breadth round trips plus a small momentum book, reusing the Dec 24
-// tuned parameters unchanged: breadth 20, max buys 24, 0.01 SOL stakes,
-// stop -12%, take +60%, trail 25% after +15%.
-// Deterministic: decisions use only batch slots, reserves and trade flow.
+// Dec 25 sprint entrant: two small books sharing one risk envelope.
+// Book A harvests breadth: many tiny round trips on newly active curves.
+// Book B follows confirmed momentum, but only while breadth slots remain
+// scarce enough that total buys stay capped. Every decision derives from
+// replay data alone (slots, reserves, trade flow); nothing reads a clock
+// and nothing samples randomness, so two runs emit identical orders.
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
-const BREADTH_TARGET = 20;
-const MAX_BUYS = 24;
-const BREADTH_STAKE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
-const MOMO_STAKE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
-const MIN_REAL_SOL = 3n * LAMPORTS_PER_SOL;
-const MAX_REAL_SOL = 120n * LAMPORTS_PER_SOL;
-const STOP_PCT = -12;
-const TAKE_PCT = 60;
-const TRAIL_PCT = 25;
-const BREADTH_HOLD_SLOTS = 1800; // ~6 min
-const MOMO_HOLD_SLOTS = 9000; // ~1 h
-const SLIPPAGE_BPS = 3000;
-// Named entry gates (values unchanged from Dec 24 tuning) so the breadth
-// and momentum filters below read as one auditable parameter block.
-const STALE_SLOTS = 300;
-const BREADTH_MIN_AGE = 150;
-const BREADTH_MIN_BUYS = 3;
-const MOMO_MIN_AGE = 600;
-const MOMO_MAX_AGE = 27000;
-const MOMO_MIN_BUYS = 8;
-const MOMO_MIN_FLOW_SOL = 0.5;
-const TRAIL_ARM_PCT = 15;
+const CFG = {
+  breadthGoal: 20, // distinct coins to round-trip for the guardrail
+  buyBudget: 24, // hard ceiling on buy orders across both books
+  ticket: LAMPORTS_PER_SOL / 100n, // 0.01 SOL per position, either book
+  reserveFloor: 3n * LAMPORTS_PER_SOL, // skip curves thinner than 3 SOL
+  reserveCeiling: 120n * LAMPORTS_PER_SOL, // skip near-graduation curves
+  stopLossPct: -12,
+  takeProfitPct: 60,
+  trailGivebackPct: 25, // exit after surrendering this much from peak
+  trailArmPct: 15, // trailing only arms once a trade is this far ahead
+  breadthMaxAgeSlots: 1800, // roughly six minutes of slot time
+  momoMaxAgeSlots: 9000, // roughly one hour of slot time
+  slippageBps: 3000,
+  quietLimitSlots: 300, // ignore coins with no recent trade
+} as const;
 
-interface Track {
-  firstSlot: number;
-  firstPrice: number;
-  lastPrice: number;
-  peakPrice: number;
-  buys: number;
-  sells: number;
-  buyVol: number;
-  sellVol: number;
-  lastTradeSlot: number;
-}
-interface Held {
-  entrySlot: number;
-  entryPrice: number;
-  peakPrice: number;
-  kind: 'breadth' | 'momo';
+// Entry gates, grouped so a reviewer can audit them at a glance.
+const GATE = {
+  breadth: { minAge: 150, minBuys: 3, minMovePct: -30, maxMovePct: 120 },
+  momo: { minAge: 600, maxAge: 27000, minBuys: 8, minMovePct: 15, maxMovePct: 180, minNetFlowSol: 0.5 },
+} as const;
+
+type BookName = 'breadth' | 'momo';
+
+interface CoinWatch {
+  bornSlot: number;
+  openQuote: number;
+  latestQuote: number;
+  highestQuote: number;
+  buyCount: number;
+  sellCount: number;
+  boughtSol: number;
+  soldSol: number;
+  touchedSlot: number;
 }
 
-const tracks = new Map<string, Track>();
-const held = new Map<string, Held>();
-const breadthDone = new Set<string>();
-const tried = new Set<string>();
-let buysSent = 0;
+interface OpenTicket {
+  openedSlot: number;
+  paidQuote: number;
+  bestQuote: number;
+  book: BookName;
+}
 
-function priceOf(c: { virtual_quote_reserves: bigint; virtual_token_reserves: bigint }): number {
-  if (c.virtual_token_reserves === 0n) return 0;
-  return Number(c.virtual_quote_reserves) / Number(c.virtual_token_reserves);
+interface CurveLike {
+  virtual_quote_reserves: bigint;
+  virtual_token_reserves: bigint;
+}
+
+// Spot quote from virtual reserves; zero guards an empty token side.
+function quoteOf(curve: CurveLike): number {
+  return curve.virtual_token_reserves === 0n
+    ? 0
+    : Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+}
+
+// Percentage move from a reference quote to the current one.
+function movePct(reference: number, current: number): number {
+  return reference > 0 ? (current / reference - 1) * 100 : 0;
+}
+
+const watchlist = new Map<string, CoinWatch>();
+const openTickets = new Map<string, OpenTicket>();
+const breadthFinished = new Set<string>();
+const everBought = new Set<string>();
+let buysPlaced = 0;
+
+// Fold one batch of trade events into the per-coin watch records.
+function absorbTrades(state: any, batch: any): void {
+  for (const event of batch.events) {
+    if (event.event !== 'TradeEvent') continue;
+    const curve = state.curves.get(event.mint);
+    if (!curve) continue;
+    const quote = quoteOf(curve);
+    let watch = watchlist.get(event.mint);
+    if (!watch) {
+      watch = {
+        bornSlot: batch.slot,
+        openQuote: quote,
+        latestQuote: quote,
+        highestQuote: quote,
+        buyCount: 0,
+        sellCount: 0,
+        boughtSol: 0,
+        soldSol: 0,
+        touchedSlot: batch.slot,
+      };
+      watchlist.set(event.mint, watch);
+    }
+    watch.latestQuote = quote;
+    watch.highestQuote = Math.max(watch.highestQuote, quote);
+    watch.touchedSlot = batch.slot;
+    const flowSol = Number(BigInt(event.quote_amount)) / 1e9;
+    if (event.is_buy) {
+      watch.buyCount += 1;
+      watch.boughtSol += flowSol;
+    } else {
+      watch.sellCount += 1;
+      watch.soldSol += flowSol;
+    }
+  }
+}
+
+// Decide whether an open ticket should close at the current quote.
+function shouldClose(ticket: OpenTicket, quote: number, slot: number): boolean {
+  const gainPct = movePct(ticket.paidQuote, quote);
+  const offPeakPct = movePct(ticket.bestQuote, quote);
+  const ageSlots = slot - ticket.openedSlot;
+  const ageLimit = ticket.book === 'breadth' ? CFG.breadthMaxAgeSlots : CFG.momoMaxAgeSlots;
+  return (
+    gainPct <= CFG.stopLossPct ||
+    gainPct >= CFG.takeProfitPct ||
+    (gainPct > CFG.trailArmPct && offPeakPct <= -CFG.trailGivebackPct) ||
+    ageSlots >= ageLimit
+  );
+}
+
+// How many breadth round trips are done or currently in flight.
+function breadthProgress(): number {
+  let inFlight = 0;
+  for (const ticket of openTickets.values()) {
+    if (ticket.book === 'breadth') inFlight += 1;
+  }
+  return breadthFinished.size + inFlight;
 }
 
 await runBot({
   onBatch(state, batch) {
-    const orders: OrderInput[] = [];
-    const slot = batch.slot;
-    // Update tracks from trades.
-    for (const e of batch.events) {
-      if (e.event !== 'TradeEvent') continue;
-      const curve = state.curves.get(e.mint);
-      if (!curve) continue;
-      const p = priceOf(curve);
-      let t = tracks.get(e.mint);
-      if (!t) {
-        t = { firstSlot: slot, firstPrice: p, lastPrice: p, peakPrice: p, buys: 0, sells: 0, buyVol: 0, sellVol: 0, lastTradeSlot: slot };
-        tracks.set(e.mint, t);
-      }
-      t.lastPrice = p;
-      if (p > t.peakPrice) t.peakPrice = p;
-      t.lastTradeSlot = slot;
-      const vol = Number(BigInt(e.quote_amount)) / 1e9;
-      if (e.is_buy) { t.buys++; t.buyVol += vol; } else { t.sells++; t.sellVol += vol; }
-    }
-    // Exits first.
-    for (const [mint, pos] of state.positions) {
+    const outgoing: OrderInput[] = [];
+    const slotNow = batch.slot;
+    const orderCap = state.hello.caps.max_orders_per_batch;
+    absorbTrades(state, batch);
+
+    // Exits run before entries so freed slots can be reused same batch.
+    for (const [mint, position] of state.positions) {
       const curve = state.curves.get(mint);
-      const h = held.get(mint);
-      if (!curve || curve.complete || !h) continue;
-      const p = priceOf(curve);
-      if (p > h.peakPrice) h.peakPrice = p;
-      const changePct = h.entryPrice > 0 ? (p / h.entryPrice - 1) * 100 : 0;
-      const fromPeakPct = h.peakPrice > 0 ? (p / h.peakPrice - 1) * 100 : 0;
-      const age = slot - h.entrySlot;
-      const holdLimit = h.kind === 'breadth' ? BREADTH_HOLD_SLOTS : MOMO_HOLD_SLOTS;
-      const exit =
-        changePct <= STOP_PCT ||
-        changePct >= TAKE_PCT ||
-        (changePct > TRAIL_ARM_PCT && fromPeakPct <= -TRAIL_PCT) ||
-        age >= holdLimit;
-      if (exit && orders.length < state.hello.caps.max_orders_per_batch) {
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: SLIPPAGE_BPS });
-        if (h.kind === 'breadth') breadthDone.add(mint);
-        held.delete(mint);
-      }
+      const ticket = openTickets.get(mint);
+      if (!curve || curve.complete || !ticket) continue;
+      const quote = quoteOf(curve);
+      ticket.bestQuote = Math.max(ticket.bestQuote, quote);
+      if (!shouldClose(ticket, quote, slotNow)) continue;
+      if (outgoing.length >= orderCap) continue;
+      outgoing.push({
+        side: 'sell',
+        mint,
+        token_amount: position.token_amount,
+        max_slippage_bps: CFG.slippageBps,
+      });
+      if (ticket.book === 'breadth') breadthFinished.add(mint);
+      openTickets.delete(mint);
     }
-    // Entries.
-    let free = state.freeCashLamports();
-    const tx = state.txFeeLamports();
-    let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
-    const candidates: { mint: string; score: number; kind: 'breadth' | 'momo' }[] = [];
-    for (const [mint, t] of tracks) {
-      if (state.positions.has(mint) || held.has(mint) || tried.has(mint)) continue;
+
+    // Score every watched coin that could still be bought.
+    const wantBreadth = breadthProgress() < CFG.breadthGoal;
+    const shortlist: { mint: string; rank: number; book: BookName }[] = [];
+    for (const [mint, watch] of watchlist) {
+      if (state.positions.has(mint) || openTickets.has(mint) || everBought.has(mint)) continue;
       const curve = state.curves.get(mint);
       if (!curve || curve.complete) continue;
-      if (curve.real_quote_reserves < MIN_REAL_SOL || curve.real_quote_reserves > MAX_REAL_SOL) continue;
-      if (slot - t.lastTradeSlot > STALE_SLOTS) continue;
-      const age = slot - t.firstSlot;
-      const changePct = t.firstPrice > 0 ? (t.lastPrice / t.firstPrice - 1) * 100 : 0;
-      const flow = t.buyVol - t.sellVol;
-      const needBreadth = breadthDone.size + [...held.values()].filter((h) => h.kind === 'breadth').length < BREADTH_TARGET;
-      if (needBreadth && age > BREADTH_MIN_AGE && t.buys >= BREADTH_MIN_BUYS && changePct > -30 && changePct < 120) {
-        candidates.push({ mint, score: flow, kind: 'breadth' });
-      } else if (age > MOMO_MIN_AGE && age < MOMO_MAX_AGE && t.buys >= MOMO_MIN_BUYS && changePct > 15 && changePct < 180 && flow > MOMO_MIN_FLOW_SOL) {
-        candidates.push({ mint, score: flow + changePct / 50, kind: 'momo' });
+      if (curve.real_quote_reserves < CFG.reserveFloor) continue;
+      if (curve.real_quote_reserves > CFG.reserveCeiling) continue;
+      if (slotNow - watch.touchedSlot > CFG.quietLimitSlots) continue;
+      const coinAge = slotNow - watch.bornSlot;
+      const driftPct = movePct(watch.openQuote, watch.latestQuote);
+      const netFlowSol = watch.boughtSol - watch.soldSol;
+      const g = GATE.breadth;
+      const m = GATE.momo;
+      if (wantBreadth && coinAge > g.minAge && watch.buyCount >= g.minBuys && driftPct > g.minMovePct && driftPct < g.maxMovePct) {
+        shortlist.push({ mint, rank: netFlowSol, book: 'breadth' });
+      } else if (coinAge > m.minAge && coinAge < m.maxAge && watch.buyCount >= m.minBuys && driftPct > m.minMovePct && driftPct < m.maxMovePct && netFlowSol > m.minNetFlowSol) {
+        shortlist.push({ mint, rank: netFlowSol + driftPct / 50, book: 'momo' });
       }
     }
-    candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
-    for (const c of candidates) {
-      if (buysSent >= MAX_BUYS) break;
-      if (slots <= 0 || orders.length >= state.hello.caps.max_orders_per_batch) break;
-      const stake = c.kind === 'breadth' ? BREADTH_STAKE : MOMO_STAKE;
-      const cap = state.maxBuyLamports(c.mint);
-      const amount = cap < stake ? cap : stake;
-      if (amount < LAMPORTS_PER_SOL / 100n) continue; // at least 0.01 SOL round trip
-      if (free < amount + tx) continue;
-      const curve = state.curves.get(c.mint)!;
-      orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS });
-      held.set(c.mint, { entrySlot: slot, entryPrice: priceOf(curve), peakPrice: priceOf(curve), kind: c.kind });
-      tried.add(c.mint);
-      buysSent++;
-      free -= amount + tx;
-      slots -= 1;
+    // Highest rank first; mint order breaks ties deterministically.
+    shortlist.sort((a, b) => b.rank - a.rank || (a.mint < b.mint ? -1 : 1));
+
+    // Spend the remaining buy budget down the shortlist.
+    let cashLeft = state.freeCashLamports();
+    const feePerTx = state.txFeeLamports();
+    let positionRoom = state.hello.caps.max_open_positions - state.committedPositionCount();
+    for (const pick of shortlist) {
+      if (buysPlaced >= CFG.buyBudget) break;
+      if (positionRoom <= 0 || outgoing.length >= orderCap) break;
+      const allowed = state.maxBuyLamports(pick.mint);
+      const spend = allowed < CFG.ticket ? allowed : CFG.ticket;
+      if (spend < CFG.ticket) continue; // round trip must reach 0.01 SOL
+      if (cashLeft < spend + feePerTx) continue;
+      const entryQuote = quoteOf(state.curves.get(pick.mint)!);
+      outgoing.push({
+        side: 'buy',
+        mint: pick.mint,
+        quote_lamports: spend,
+        max_slippage_bps: CFG.slippageBps,
+      });
+      openTickets.set(pick.mint, {
+        openedSlot: slotNow,
+        paidQuote: entryQuote,
+        bestQuote: entryQuote,
+        book: pick.book,
+      });
+      everBought.add(pick.mint);
+      buysPlaced += 1;
+      cashLeft -= spend + feePerTx;
+      positionRoom -= 1;
     }
-    return orders;
+    return outgoing;
   },
 });
