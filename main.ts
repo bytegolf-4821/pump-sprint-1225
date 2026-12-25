@@ -6,6 +6,12 @@
 // and nothing samples randomness, so two runs emit identical orders.
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
+// Parameter rationale (reviewed Dec 25): breadthGoal mirrors the
+// 20-coin round-trip guardrail; buyBudget/ticket bound total exposure
+// so even a full stop-out sequence stays well inside a 50% drawdown,
+// while stop/take-profit/trailing exits aim for net PnL > 0, the
+// paid-place condition. Reserve band skips thin and near-graduation
+// curves where slippage would dominate the 0.01 SOL ticket.
 const CFG = {
   breadthGoal: 20, // distinct coins to round-trip for the guardrail
   buyBudget: 24, // hard ceiling on buy orders across both books
@@ -179,6 +185,10 @@ await runBot({
       }
     }
     // Highest rank first; mint order breaks ties deterministically.
+    // Determinism note: rank derives only from absorbed trade flow and
+    // quotes in this replay; no wall clock, RNG, or iteration-order
+    // dependence (Map order is insertion order, ties resolved above),
+    // so identical input batches always emit identical order lists.
     shortlist.sort((a, b) => b.rank - a.rank || (a.mint < b.mint ? -1 : 1));
 
     // Spend the remaining buy budget down the shortlist.
